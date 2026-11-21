@@ -2396,7 +2396,10 @@ INDEX_HTML = r'''<!doctype html>
           <div class="row" style="margin-bottom:8px;">
             <div class="col">
               <label>Seed (-1 = Random)</label>
-              <input type="number" id="seed" value="-1">
+              <div class="row" style="gap:4px;">
+                <input type="number" id="seed" value="-1" style="flex:1; min-width:0;">
+                <button type="button" class="btn-sub" onclick="$('#seed').value='-1'; showToast('Seed reset to Random (-1)', 'info', 1500);" title="Reset seed to Random (-1)" style="padding:5px 8px; font-size:13px;">🎲</button>
+              </div>
             </div>
             <div class="col">
               <label>Batch Count</label>
