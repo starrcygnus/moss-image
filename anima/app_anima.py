@@ -2407,6 +2407,11 @@ INDEX_HTML = r'''<!doctype html>
               <input type="number" id="batch" min="1" max="8" value="1">
             </div>
           </div>
+          <div class="row" style="margin-top:4px;">
+            <button type="button" class="btn-sub" id="btn-gen-to-i2i" onclick="sendToImg2Img()" style="flex:1; padding:7px 10px; display:flex; align-items:center; justify-content:center; gap:6px;" title="Send the currently displayed image to the Img2Img tab">
+              <span>🖼️ Send Displayed Image to Img2Img ➡️</span>
+            </button>
+          </div>
         </div>
 
         <!-- Tab 2: Img2Img -->
@@ -3468,6 +3473,7 @@ INDEX_HTML = r'''<!doctype html>
       $('#btn-dl').style.display = 'inline-block';
       $('#btn-copy-seed').style.display = 'inline-block';
       $('#btn-to-i2i').style.display = 'inline-block';
+      if ($('#btn-gen-to-i2i')) $('#btn-gen-to-i2i').style.borderColor = 'var(--accent)';
 
       // Add to gallery
       const strip = $('#gallery-strip');
@@ -3510,7 +3516,9 @@ INDEX_HTML = r'''<!doctype html>
     }
 
     async function sendToImg2Img() {
-      if (!gState.currentFilename) return;
+      if (!gState.currentFilename) {
+        return showToast("No displayed image to send yet.", "info", 2000);
+      }
       try {
         const res = await fetch('/api/copy_to_input', {
           method: 'POST',
@@ -3526,6 +3534,8 @@ INDEX_HTML = r'''<!doctype html>
       $('#i2i-placeholder').style.display = 'none';
       $('#i2i-preview').src = `/api/view?filename=${gState.inputImage}&type=input`;
       $('#i2i-preview').style.display = 'block';
+      inspectImagePrompt(gState.inputImage, 'i2i', false);
+      showToast("Sent displayed image to Img2Img!", "success", 2000);
     }
 
     async function clearCache() {
