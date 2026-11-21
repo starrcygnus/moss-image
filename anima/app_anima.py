@@ -2399,6 +2399,7 @@ INDEX_HTML = r'''<!doctype html>
               <div class="row" style="gap:4px;">
                 <input type="number" id="seed" value="-1" style="flex:1; min-width:0;">
                 <button type="button" class="btn-sub" onclick="$('#seed').value='-1'; showToast('Seed reset to Random (-1)', 'info', 1500);" title="Reset seed to Random (-1)" style="padding:5px 8px; font-size:13px;">🎲</button>
+                <button type="button" class="btn-sub" onclick="reuseLastSeed()" title="Reuse seed from current / last generated image" style="padding:5px 8px; font-size:13px;">♻️</button>
               </div>
             </div>
             <div class="col">
@@ -3496,6 +3497,15 @@ INDEX_HTML = r'''<!doctype html>
       if (gState.currentSeed !== null) {
         navigator.clipboard.writeText(String(gState.currentSeed));
         showToast(`Seed ${gState.currentSeed} copied!`, "success");
+      }
+    }
+
+    function reuseLastSeed() {
+      if (gState.currentSeed !== null && gState.currentSeed !== undefined && gState.currentSeed !== '') {
+        $('#seed').value = gState.currentSeed;
+        showToast(`Reused seed: ${gState.currentSeed}`, "success", 1800);
+      } else {
+        showToast("No generated image seed yet.", "info", 1800);
       }
     }
 
