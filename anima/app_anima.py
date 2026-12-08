@@ -1072,23 +1072,63 @@ def ensure_valid_ext(fname, default_ext=".safetensors"):
         fname += default_ext
     return fname
 
+GENERIC_MODEL_STEMS = {
+    "lora", "model", "checkpoint", "weights", "pytorch_lora_weights",
+    "adapter_model", "download", "file", "view", "diffusion_pytorch_model", "unet"
+}
+
+def _is_generic_model_name(name):
+    if not name:
+        return True
+    stem = os.path.splitext(os.path.basename(name.strip()))[0].lower().strip(" _-")
+    return not stem or stem in GENERIC_MODEL_STEMS or stem.isdigit()
+
+def _extract_cd_filename(cd_str):
+    if not cd_str:
+        return None
+    m = re.search(r"filename\*\s*=\s*UTF-8''([^;]+)", cd_str, re.I)
+    if m:
+        return urllib.parse.unquote(m.group(1)).strip().strip('"').strip("'")
+    m = re.search(r'filename\s*=\s*"([^"]+)"', cd_str, re.I)
+    if m:
+        return urllib.parse.unquote(m.group(1)).strip().strip('"').strip("'")
+    m = re.search(r"filename\s*=\s*([^;\s]+)", cd_str, re.I)
+    if m:
+        return urllib.parse.unquote(m.group(1)).strip().strip('"').strip("'")
+    return None
+
 def filename_from_headers(headers, final_url=""):
-    cd = headers.get("Content-Disposition", "")
-    if cd:
-        m = re.search(r"filename\*=UTF-8''([^;]+)", cd, re.I)
-        if m:
-            return urllib.parse.unquote(m.group(1)).strip().strip('"').strip("'")
-        m = re.search(r'filename="?([^";]+)"?', cd, re.I)
-        if m:
-            return urllib.parse.unquote(m.group(1)).strip().strip('"').strip("'")
+    if headers:
+        cd = headers.get("Content-Disposition") or headers.get("content-disposition") or ""
+        fn = _extract_cd_filename(cd)
+        if fn:
+            return fn
     if final_url:
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(final_url).query)
-        rcd = qs.get("response-content-disposition", [""])[0]
-        if rcd:
-            m = re.search(r'filename="?([^";]+)"?', urllib.parse.unquote(rcd), re.I)
-            if m:
-                return m.group(1).strip().strip('"').strip("'")
+        for qk in ("response-content-disposition", "filename"):
+            qv = qs.get(qk, [""])[0]
+            if qv:
+                fn = _extract_cd_filename(urllib.parse.unquote(qv)) if qk != "filename" else urllib.parse.unquote(qv).strip().strip('"')
+                if fn:
+                    return fn
     return None
+
+def _probe_url_filename(url):
+    fn = filename_from_headers({}, url)
+    if fn and not _is_generic_model_name(fn):
+        return fn
+    try:
+        r = requests.head(url, allow_redirects=True, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+        fn_h = filename_from_headers(r.headers, r.url)
+        if fn_h and not _is_generic_model_name(fn_h):
+            return fn_h
+        if r.url and r.url != url:
+            tail = urllib.parse.unquote(r.url.split("?")[0].rstrip("/").split("/")[-1])
+            if tail and not _is_generic_model_name(tail):
+                return tail
+    except Exception:
+        pass
+    return fn
 
 DOWNLOAD_STATE = {
     "active": False,
@@ -1280,7 +1320,7 @@ def run_download_task(raw_entry, target_type, civitai_key, custom_name_override=
 
         elif is_presigned:
             DOWNLOAD_STATE["msg"] = f"Downloading {label} from direct storage link..."
-            fname = custom_name or filename_from_headers({}, url) or urllib.parse.unquote(url.split("?")[0].rstrip("/").split("/")[-1])
+            fname = custom_name or _probe_url_filename(url) or urllib.parse.unquote(url.split("?")[0].rstrip("/").split("/")[-1])
             fname = ensure_valid_ext(fname)
             DOWNLOAD_STATE["filename"] = fname
             download_file_robust(url, dest_dir, fname, headers=None)
@@ -1296,6 +1336,7 @@ def run_download_task(raw_entry, target_type, civitai_key, custom_name_override=
             version_id = None
             dl_url = url
             fname = custom_name
+            api_fname = None
 
             m_page = re.search(r"/models/(\d+)", parsed.path)
             m_dl = re.search(r"/api/download/models/(\d+)", parsed.path)
@@ -1321,13 +1362,12 @@ def run_download_task(raw_entry, target_type, civitai_key, custom_name_override=
                     r_ver = requests.get(f"https://civitai.com/api/v1/model-versions/{version_id}", headers=headers, timeout=30)
                     if r_ver.status_code == 200:
                         civitai_vdata = r_ver.json()
-                        if not fname:
-                            files = civitai_vdata.get("files") or []
-                            chosen = next((f for f in files if f.get("primary")), files[0] if files else None)
-                            if chosen:
-                                fname = chosen.get("name")
-                                if chosen.get("downloadUrl"):
-                                    dl_url = chosen["downloadUrl"]
+                        files = civitai_vdata.get("files") or []
+                        chosen = next((f for f in files if f.get("primary")), files[0] if files else None)
+                        if chosen:
+                            api_fname = chosen.get("name")
+                            if not fname and chosen.get("downloadUrl"):
+                                dl_url = chosen["downloadUrl"]
                 except Exception:
                     pass
 
@@ -1340,15 +1380,28 @@ def run_download_task(raw_entry, target_type, civitai_key, custom_name_override=
                 final_url = resp.headers["Location"]
                 if "civitai.com/login" in final_url:
                     raise RuntimeError("Civitai requires an API Key for this model. Please enter your Civitai API Key.")
-                if not fname:
-                    fname = filename_from_headers(resp.headers, final_url)
+                hdr_fname = filename_from_headers(resp.headers, final_url)
             elif resp.status_code in (401, 403):
                 raise RuntimeError(f"Civitai returned HTTP {resp.status_code}. Please provide a valid Civitai API Key.")
             else:
                 resp.raise_for_status()
                 final_url = dl_url
-                if not fname:
-                    fname = filename_from_headers(resp.headers, final_url)
+                hdr_fname = filename_from_headers(resp.headers, final_url)
+
+            if not fname:
+                # Prefer browser Content-Disposition filename, then API filename, then descriptive model+version name
+                if hdr_fname and not _is_generic_model_name(hdr_fname):
+                    fname = hdr_fname
+                elif api_fname and not _is_generic_model_name(api_fname):
+                    fname = api_fname
+                elif civitai_vdata:
+                    m_name = ((civitai_vdata.get("model") or {}).get("name") or "").strip()
+                    v_name = (civitai_vdata.get("name") or "").strip()
+                    combo = f"{m_name}_{v_name}".strip("_ ") if m_name else v_name
+                    combo = re.sub(r"[^\w\-. ]+", "_", combo).strip(" _.")
+                    fname = combo if combo else (hdr_fname or api_fname)
+                else:
+                    fname = hdr_fname or api_fname
 
             if not fname:
                 fname = f"civitai_{label.lower().replace(' ', '_')}_{version_id or 'custom'}.safetensors"
@@ -1363,7 +1416,7 @@ def run_download_task(raw_entry, target_type, civitai_key, custom_name_override=
         else:
             if "huggingface.co" in domain and "/blob/" in url:
                 url = url.replace("/blob/", "/resolve/", 1)
-            fname = custom_name or urllib.parse.unquote(url.split("?")[0].rstrip("/").split("/")[-1])
+            fname = custom_name or _probe_url_filename(url) or urllib.parse.unquote(url.split("?")[0].rstrip("/").split("/")[-1])
             fname = ensure_valid_ext(fname)
             DOWNLOAD_STATE["filename"] = fname
             DOWNLOAD_STATE["msg"] = f"Downloading {fname}..."
