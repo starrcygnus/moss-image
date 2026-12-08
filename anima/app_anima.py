@@ -300,7 +300,7 @@ def embed_png_metadata(img_path, meta_info, final_caption=""):
             f"Model: {p.get('checkpoint', 'anima-base-v1.0.safetensors')}",
         ]
 
-        for i in range(1, 7):
+        for i in range(1, 9):
             l_name = p.get(f"lora{i}")
             if l_name and l_name != "None" and p.get(f"lora{i}_enabled", True):
                 param_parts.append(f"LoRA {i}: {l_name} ({p.get(f'lora{i}_strength', 1.0)})")
@@ -728,11 +728,11 @@ def build_workflow(p):
         "VAELoader", "vae_name", wf["3"]["inputs"]["vae_name"], ["qwen_image_vae", "qwen", "wan"]
     )
 
-    # Chain up to 6 LoRAs dynamically
+    # Chain up to 8 LoRAs dynamically
     curr_model = ["1", 0]
     curr_clip = ["2", 0]
 
-    for i in range(1, 7):
+    for i in range(1, 9):
         l_name = p.get(f"lora{i}", "None")
         l_enabled = p.get(f"lora{i}_enabled", True)
         if isinstance(l_enabled, str):
@@ -1596,6 +1596,79 @@ def api_lora_triggers():
     if not name or name == "None":
         return jsonify(name=name, triggers=[], source="none")
     return jsonify(get_lora_triggers_data(name, fetch_civitai=fetch_civitai))
+
+def _get_lora_sets_path():
+    cfg = get_drive_config()
+    if cfg["connected"] and cfg["models_dir"]:
+        base_dir = os.path.dirname(cfg["models_dir"].rstrip("/\\"))
+        if os.path.isdir(base_dir):
+            return os.path.join(base_dir, "lora_sets.json"), "Google Drive"
+    return os.path.join(HERE, "lora_sets.json"), "Colab local"
+
+def _read_lora_sets():
+    path, storage = _get_lora_sets_path()
+    sets = {}
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    sets = data
+        except Exception:
+            sets = {}
+    return sets, path, storage
+
+def _write_lora_sets(sets, path):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(sets, f, indent=2, ensure_ascii=False)
+
+@app.get("/api/lora_sets")
+def api_get_lora_sets():
+    sets, _, storage = _read_lora_sets()
+    return jsonify(sets=sets, storage=storage)
+
+@app.post("/api/lora_sets")
+def api_save_lora_set():
+    p = request.get_json(force=True, silent=True) or {}
+    sets, path, storage = _read_lora_sets()
+    if isinstance(p.get("import_sets"), dict):
+        for k, v in p["import_sets"].items():
+            if isinstance(k, str) and k.strip() and isinstance(v, list):
+                sets[k.strip()] = v[:8]
+        _write_lora_sets(sets, path)
+        return jsonify(sets=sets, storage=storage)
+    name = (p.get("name") or "").strip()
+    loras = p.get("loras") or []
+    if not name:
+        return jsonify(error="Please enter a name for the LoRA set."), 400
+    cleaned = []
+    for item in loras[:8]:
+        if isinstance(item, dict) and item.get("name") and item["name"] != "None":
+            try:
+                st = float(item.get("strength", 1.0))
+            except (TypeError, ValueError):
+                st = 1.0
+            cleaned.append({
+                "name": str(item["name"]),
+                "strength": st,
+                "enabled": bool(item.get("enabled", True))
+            })
+    if not cleaned:
+        return jsonify(error="Select at least one LoRA before saving a set."), 400
+    sets[name] = cleaned
+    _write_lora_sets(sets, path)
+    return jsonify(sets=sets, storage=storage)
+
+@app.post("/api/lora_sets/delete")
+def api_delete_lora_set():
+    p = request.get_json(force=True, silent=True) or {}
+    name = (p.get("name") or "").strip()
+    sets, path, storage = _read_lora_sets()
+    if name in sets:
+        del sets[name]
+        _write_lora_sets(sets, path)
+    return jsonify(sets=sets, storage=storage)
 
 @app.get("/api/tags")
 def search_tags():
@@ -2581,11 +2654,12 @@ INDEX_HTML = r'''<!doctype html>
           </div>
         </div>
 
-        <!-- 6-Slot LoRA Rack -->
+        <!-- 8-Slot LoRA Rack -->
         <div class="accordion" style="margin-top:4px;">
           <div class="accordion-header" onclick="toggleAcc(this)">
-            <span>🎛️ LoRA Rack (6 Slots Active)</span>
-            <div class="row" style="gap:8px; align-items:center;" onclick="event.stopPropagation()">
+            <span>🎛️ LoRA Rack (8 Slots)</span>
+            <div class="row" style="gap:6px; align-items:center;" onclick="event.stopPropagation()">
+              <button type="button" class="btn-sub" style="padding:1px 6px; font-size:10px;" onclick="clearAllLoras()" title="Reset all 8 LoRA slots to None">🧹 Clear</button>
               <label style="display:flex; align-items:center; gap:4px; font-size:10.5px; color:var(--text-muted); cursor:pointer;" title="Automatically insert/remove trigger words when selecting a LoRA">
                 <input type="checkbox" id="lora-auto-triggers" checked style="accent-color:var(--accent); cursor:pointer;"> Auto-triggers
               </label>
@@ -2593,6 +2667,22 @@ INDEX_HTML = r'''<!doctype html>
             </div>
           </div>
           <div class="accordion-body" id="lora-rack-body" style="display:flex; flex-direction:column; gap:8px; padding:8px;">
+            <!-- LoRA Sets (Saved Combinations) -->
+            <div style="background:var(--bg-panel); border:1px solid var(--border); border-radius:6px; padding:6px 8px; display:flex; flex-direction:column; gap:5px;">
+              <div class="row" style="gap:4px;">
+                <select id="lora-set-select" style="flex:1; min-width:0; font-size:11px; padding:4px 6px;" onchange="applyLoraSet(this.value)">
+                  <option value="">-- Select Saved LoRA Set --</option>
+                </select>
+                <button type="button" class="btn-sub" style="padding:4px 7px; font-size:11px;" onclick="deleteLoraSet()" title="Delete selected LoRA set">🗑️</button>
+                <button type="button" class="btn-sub" style="padding:4px 7px; font-size:11px;" onclick="exportLoraSets()" title="Export all LoRA sets to JSON">📤</button>
+                <button type="button" class="btn-sub" style="padding:4px 7px; font-size:11px;" onclick="$('#lora-sets-import').click()" title="Import LoRA sets from JSON">📥</button>
+                <input type="file" id="lora-sets-import" accept=".json,application/json" style="display:none" onchange="importLoraSets(this.files[0]); this.value='';">
+              </div>
+              <div class="row" style="gap:4px;">
+                <input type="text" id="lora-set-name" placeholder="Set name (e.g. Style + Turbo)" style="flex:1; min-width:0; font-size:11px; padding:4px 7px;">
+                <button type="button" class="btn-sub" style="padding:4px 9px; font-size:11px; border-color:var(--accent);" onclick="saveLoraSet()" title="Save current active LoRAs + weights as a set">💾 Save Set</button>
+              </div>
+            </div>
             <div class="lora-slot" id="slot-card-1">
               <div class="lora-header">
                 <label><input type="checkbox" id="lora-1-on" checked onchange="onLoraSlotChanged(1)"> Slot 1</label>
@@ -2712,6 +2802,46 @@ INDEX_HTML = r'''<!doctype html>
                   oninput="syncLoraWeight(6, 'range')">
               </div>
               <div id="lora-6-triggers" style="display:none; flex-wrap:wrap; gap:4px; margin-top:4px; align-items:center;"></div>
+            </div>
+            <div class="lora-slot" id="slot-card-7">
+              <div class="lora-header">
+                <label><input type="checkbox" id="lora-7-on" checked onchange="onLoraSlotChanged(7)"> Slot 7</label>
+                <div class="row" style="gap:4px; align-items:center;">
+                  <span style="font-size:10px; color:var(--text-muted);">Weight:</span>
+                  <input type="number" id="lora-7-num" step="0.05" min="-5.0" max="10.0" value="1.0"
+                    style="width:68px; padding:2px 4px; font-size:11px; font-weight:600; text-align:center; background:var(--bg-card); border:1px solid var(--border); border-radius:4px; color:var(--text);"
+                    oninput="syncLoraWeight(7, 'num')">
+                  <button type="button" class="btn-sub" style="padding:1px 5px; font-size:10px;" onclick="resetLoraSlot(7)" title="Reset to 1.0">↺</button>
+                </div>
+              </div>
+              <div class="row" style="margin-top:2px;">
+                <select id="lora-7-name" style="flex:1;" onchange="onLoraSlotChanged(7)">
+                  <option value="None">None</option>
+                </select>
+                <input type="range" id="lora-7-str" min="-2.0" max="5.0" step="0.05" value="1.0" style="width:130px;"
+                  oninput="syncLoraWeight(7, 'range')">
+              </div>
+              <div id="lora-7-triggers" style="display:none; flex-wrap:wrap; gap:4px; margin-top:4px; align-items:center;"></div>
+            </div>
+            <div class="lora-slot" id="slot-card-8">
+              <div class="lora-header">
+                <label><input type="checkbox" id="lora-8-on" checked onchange="onLoraSlotChanged(8)"> Slot 8</label>
+                <div class="row" style="gap:4px; align-items:center;">
+                  <span style="font-size:10px; color:var(--text-muted);">Weight:</span>
+                  <input type="number" id="lora-8-num" step="0.05" min="-5.0" max="10.0" value="1.0"
+                    style="width:68px; padding:2px 4px; font-size:11px; font-weight:600; text-align:center; background:var(--bg-card); border:1px solid var(--border); border-radius:4px; color:var(--text);"
+                    oninput="syncLoraWeight(8, 'num')">
+                  <button type="button" class="btn-sub" style="padding:1px 5px; font-size:10px;" onclick="resetLoraSlot(8)" title="Reset to 1.0">↺</button>
+                </div>
+              </div>
+              <div class="row" style="margin-top:2px;">
+                <select id="lora-8-name" style="flex:1;" onchange="onLoraSlotChanged(8)">
+                  <option value="None">None</option>
+                </select>
+                <input type="range" id="lora-8-str" min="-2.0" max="5.0" step="0.05" value="1.0" style="width:130px;"
+                  oninput="syncLoraWeight(8, 'range')">
+              </div>
+              <div id="lora-8-triggers" style="display:none; flex-wrap:wrap; gap:4px; margin-top:4px; align-items:center;"></div>
             </div>
           </div>
         </div>
@@ -2915,7 +3045,7 @@ INDEX_HTML = r'''<!doctype html>
     }
 
     function populateLoraSlots() {
-      for (let i = 1; i <= 6; i++) {
+      for (let i = 1; i <= 8; i++) {
         const sel = $(`#lora-${i}-name`);
         if (sel) {
           const curL = sel.value;
@@ -2953,7 +3083,7 @@ INDEX_HTML = r'''<!doctype html>
 
     function updateLoraBadge() {
       let count = 0;
-      for (let i = 1; i <= 6; i++) {
+      for (let i = 1; i <= 8; i++) {
         const sel = $(`#lora-${i}-name`);
         const chk = $(`#lora-${i}-on`);
         if (sel && sel.value !== 'None' && chk && chk.checked) count++;
@@ -2961,7 +3091,164 @@ INDEX_HTML = r'''<!doctype html>
       $('#lora-active-badge').innerText = `${count} active`;
     }
 
-    gState.slotTriggers = { 1: [], 2: [], 3: [], 4: [], 5: [], 6: [] };
+    gState.slotTriggers = { 1: [], 2: [], 3: [], 4: [], 5: [], 6: [], 7: [], 8: [] };
+    gState.loraSets = {};
+
+    function clearAllLoras(silent = false) {
+      const autoOn = $('#lora-auto-triggers') ? $('#lora-auto-triggers').checked : true;
+      for (let i = 1; i <= 8; i++) {
+        const sel = $(`#lora-${i}-name`);
+        const chk = $(`#lora-${i}-on`);
+        const num = $(`#lora-${i}-num`);
+        const rng = $(`#lora-${i}-str`);
+        if (sel) sel.value = 'None';
+        if (chk) chk.checked = true;
+        if (num) num.value = 1.0;
+        if (rng) rng.value = 1.0;
+        if (autoOn) _syncSlotTriggersToPrompt(i, []);
+        else gState.slotTriggers[i] = [];
+        renderSlotTriggerChips(i, 'None', null);
+      }
+      if ($('#lora-set-select')) $('#lora-set-select').value = '';
+      updateLoraBadge();
+      if (!silent) showToast('Cleared all 8 LoRA slots.', 'info', 1800);
+    }
+
+    async function loadLoraSets() {
+      try {
+        const res = await fetch('/api/lora_sets');
+        const data = await res.json();
+        gState.loraSets = data.sets || {};
+        renderLoraSetDropdown();
+      } catch (e) {
+        console.warn('LoRA sets load note:', e);
+      }
+    }
+
+    function renderLoraSetDropdown(selectedName = '') {
+      const sel = $('#lora-set-select');
+      if (!sel) return;
+      const cur = selectedName || sel.value;
+      const names = Object.keys(gState.loraSets || {}).sort((a, b) => a.localeCompare(b));
+      sel.innerHTML = `<option value="">-- Select Saved LoRA Set (${names.length}) --</option>` +
+        names.map(n => `<option value="${_escHtml(n)}">${_escHtml(n)} (${(gState.loraSets[n] || []).length})</option>`).join('');
+      if (cur && names.includes(cur)) sel.value = cur;
+    }
+
+    async function applyLoraSet(setName) {
+      if (!setName || !gState.loraSets[setName]) return;
+      const items = gState.loraSets[setName] || [];
+      clearAllLoras(true);
+      if ($('#lora-set-select')) $('#lora-set-select').value = setName;
+      if ($('#lora-set-name')) $('#lora-set-name').value = setName;
+
+      const missing = [];
+      let slot = 1;
+      for (const item of items) {
+        if (slot > 8) break;
+        const matched = matchInstalledLora(item.name);
+        if (matched) {
+          const curSlot = slot;
+          $(`#lora-${curSlot}-name`).value = matched;
+          $(`#lora-${curSlot}-on`).checked = (item.enabled !== false);
+          const st = isNaN(parseFloat(item.strength)) ? 1.0 : parseFloat(item.strength);
+          $(`#lora-${curSlot}-num`).value = st;
+          $(`#lora-${curSlot}-str`).value = Math.max(-2.0, Math.min(5.0, st));
+          await onLoraSlotChanged(curSlot);
+          slot++;
+        } else {
+          missing.push(item.name);
+        }
+      }
+      updateLoraBadge();
+      if (missing.length) {
+        showToast(`Loaded "${setName}" (missing: ${missing.join(', ')})`, 'info', 4000);
+      } else {
+        showToast(`Loaded LoRA Set "${setName}" (${slot - 1} LoRAs)!`, 'success', 2200);
+      }
+    }
+
+    async function saveLoraSet() {
+      const nameEl = $('#lora-set-name');
+      const name = (nameEl ? nameEl.value : '').trim();
+      if (!name) return showToast('Enter a name for the LoRA set first.', 'error', 2500);
+      const loras = [];
+      for (let i = 1; i <= 8; i++) {
+        const sel = $(`#lora-${i}-name`);
+        const chk = $(`#lora-${i}-on`);
+        const num = $(`#lora-${i}-num`);
+        if (sel && sel.value && sel.value !== 'None') {
+          loras.push({
+            name: sel.value,
+            strength: num ? (parseFloat(num.value) || 1.0) : 1.0,
+            enabled: chk ? chk.checked : true
+          });
+        }
+      }
+      if (!loras.length) return showToast('Select at least one LoRA before saving.', 'error', 2500);
+      try {
+        const res = await fetch('/api/lora_sets', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ name, loras })
+        });
+        const data = await res.json();
+        if (data.error) throw new Error(data.error);
+        gState.loraSets = data.sets || {};
+        renderLoraSetDropdown(name);
+        showToast(`Saved LoRA Set "${name}" (${data.storage || 'local'})!`, 'success', 2500);
+      } catch (e) {
+        showToast('Save failed: ' + e.message, 'error', 3500);
+      }
+    }
+
+    async function deleteLoraSet() {
+      const sel = $('#lora-set-select');
+      const name = sel ? sel.value : '';
+      if (!name) return showToast('Select a LoRA set to delete first.', 'info', 2000);
+      try {
+        const res = await fetch('/api/lora_sets/delete', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ name })
+        });
+        const data = await res.json();
+        gState.loraSets = data.sets || {};
+        renderLoraSetDropdown('');
+        if ($('#lora-set-name') && $('#lora-set-name').value === name) $('#lora-set-name').value = '';
+        showToast(`Deleted LoRA Set "${name}".`, 'info', 2000);
+      } catch (e) {
+        showToast('Delete failed: ' + e.message, 'error');
+      }
+    }
+
+    function exportLoraSets() {
+      const blob = new Blob([JSON.stringify(gState.loraSets || {}, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'anima_lora_sets.json';
+      a.click();
+      showToast('Exported LoRA sets JSON!', 'success', 2000);
+    }
+
+    async function importLoraSets(file) {
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        const res = await fetch('/api/lora_sets', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ import_sets: parsed })
+        });
+        const data = await res.json();
+        gState.loraSets = data.sets || {};
+        renderLoraSetDropdown();
+        showToast(`Imported LoRA sets (${Object.keys(gState.loraSets).length} total)!`, 'success', 2500);
+      } catch (e) {
+        showToast('Invalid JSON file: ' + e.message, 'error', 3500);
+      }
+    }
 
     function _cleanTagNorm(t) {
       return (t || '').trim().replace(/^\(+/, '').replace(/(?::[\d.]+)?\)+$/, '').trim().toLowerCase();
@@ -2974,7 +3261,7 @@ INDEX_HTML = r'''<!doctype html>
       gState.slotTriggers[slotIdx] = newTriggers ? [...newTriggers] : [];
 
       const activeElsewhere = new Set();
-      for (let i = 1; i <= 6; i++) {
+      for (let i = 1; i <= 8; i++) {
         if (i !== slotIdx) {
           (gState.slotTriggers[i] || []).forEach(t => activeElsewhere.add(_cleanTagNorm(t)));
         }
@@ -3129,6 +3416,23 @@ INDEX_HTML = r'''<!doctype html>
       }
     }
 
+    function matchInstalledModel(rawName) {
+      if (!rawName) return null;
+      const avail = (gState.models || []).filter(Boolean);
+      if (avail.includes(rawName)) return rawName;
+      const cleanRaw = rawName.replace(/\\/g, '/').split('/').pop().replace(/\.(safetensors|pt|ckpt|bin)$/i, '').toLowerCase();
+      for (const m of avail) {
+        const base = m.replace(/\\/g, '/').split('/').pop().replace(/\.(safetensors|pt|ckpt|bin)$/i, '').toLowerCase();
+        if (base === cleanRaw) return m;
+      }
+      const norm = s => s.replace(/[\s_-]+/g, '');
+      for (const m of avail) {
+        const base = m.replace(/\\/g, '/').split('/').pop().replace(/\.(safetensors|pt|ckpt|bin)$/i, '').toLowerCase();
+        if (norm(base) === norm(cleanRaw)) return m;
+      }
+      return null;
+    }
+
     function renderImageMetaBox(prefix, meta) {
       const box = $(`#${prefix}-meta-box`);
       if (!box) return;
@@ -3137,6 +3441,14 @@ INDEX_HTML = r'''<!doctype html>
         box.innerHTML = '';
         return;
       }
+      let modelHtml = '';
+      if (meta.checkpoint) {
+        const matchedModel = matchInstalledModel(meta.checkpoint);
+        const mColor = matchedModel ? 'var(--success)' : 'var(--text-muted)';
+        const mLabel = matchedModel ? `✓ ${matchedModel}` : `? ${meta.checkpoint}`;
+        modelHtml = `<div style="margin-top:5px; display:flex; flex-wrap:wrap; gap:4px; align-items:center;"><span style="color:var(--text-muted); font-size:10px;">Model:</span> <span style="padding:1px 6px; border-radius:4px; border:1px solid ${mColor}; color:${mColor}; font-size:10px;">${_escHtml(mLabel)}</span></div>`;
+      }
+
       const loras = meta.loras || [];
       let loraHtml = '';
       if (loras.length > 0) {
@@ -3167,6 +3479,7 @@ INDEX_HTML = r'''<!doctype html>
         </div>
         <div style="color:var(--text); line-height:1.35; word-break:break-word; max-height:72px; overflow-y:auto;">${promptPreview || '<i>(No positive prompt text)</i>'}</div>
         ${negPreview}
+        ${modelHtml}
         ${loraHtml}
         ${paramHtml}
         <div class="row" style="margin-top:6px; flex-wrap:wrap; gap:4px;">
@@ -3196,7 +3509,7 @@ INDEX_HTML = r'''<!doctype html>
         const loras = meta.loras || [];
         const missing = [];
         let slot = 1;
-        for (let i = 1; i <= 6; i++) {
+        for (let i = 1; i <= 8; i++) {
           gState.slotTriggers[i] = [];
           const sel = $(`#lora-${i}-name`);
           const chk = $(`#lora-${i}-on`);
@@ -3209,7 +3522,7 @@ INDEX_HTML = r'''<!doctype html>
           renderSlotTriggerChips(i, 'None', null);
         }
         for (const l of loras) {
-          if (slot > 6) break;
+          if (slot > 8) break;
           const matched = matchInstalledLora(l.name);
           if (matched) {
             const curSlot = slot;
@@ -3233,6 +3546,14 @@ INDEX_HTML = r'''<!doctype html>
       }
 
       if (mode === 'all') {
+        if (meta.checkpoint) {
+          const matchedCkpt = matchInstalledModel(meta.checkpoint);
+          if (matchedCkpt) {
+            $('#checkpoint').value = matchedCkpt;
+          } else {
+            showToast(`Checkpoint not installed locally: ${meta.checkpoint}`, 'info', 3500);
+          }
+        }
         if (meta.steps) {
           const stp = Math.max(4, Math.min(60, parseInt(meta.steps)));
           $('#steps').value = stp;
@@ -3255,7 +3576,7 @@ INDEX_HTML = r'''<!doctype html>
       }
 
       showToast(
-        mode === 'all' ? 'Applied prompt, LoRAs & settings!' :
+        mode === 'all' ? 'Applied prompt, model, LoRAs & settings!' :
         mode === 'loras' ? 'Applied prompt & matched LoRAs!' :
         'Applied prompt from image!',
         'success'
@@ -3443,7 +3764,7 @@ INDEX_HTML = r'''<!doctype html>
         img2img_resize: $('#img2img_resize') ? $('#img2img_resize').value : 'crop'
       };
 
-      for (let i = 1; i <= 6; i++) {
+      for (let i = 1; i <= 8; i++) {
         payload[`lora${i}`] = $(`#lora-${i}-name`) ? $(`#lora-${i}-name`).value : 'None';
         const numVal = $(`#lora-${i}-num`) ? parseFloat($(`#lora-${i}-num`).value) : 1.0;
         payload[`lora${i}_strength`] = isNaN(numVal) ? 1.0 : numVal;
@@ -3737,7 +4058,7 @@ INDEX_HTML = r'''<!doctype html>
             $('#checkpoint').value = st.filename;
           } else if (st.target_type === 'lora' && st.filename) {
             let targetSlot = 1;
-            for (let i = 1; i <= 6; i++) {
+            for (let i = 1; i <= 8; i++) {
               const s = $(`#lora-${i}-name`);
               if (s && s.value === 'None') {
                 targetSlot = i;
@@ -4089,7 +4410,7 @@ INDEX_HTML = r'''<!doctype html>
       });
     }
 
-    window.onload = () => { loadModels(); initDragAndDrop();
+    window.onload = () => { loadModels(); loadLoraSets(); initDragAndDrop();
     // Chime Notification setup
     const notifBox = $('#notif');
     if (notifBox) {
