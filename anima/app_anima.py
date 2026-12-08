@@ -3683,11 +3683,19 @@ INDEX_HTML = r'''<!doctype html>
           if (st.target_type === 'checkpoint' && st.filename) {
             $('#checkpoint').value = st.filename;
           } else if (st.target_type === 'lora' && st.filename) {
-            $('#lora-1-name').value = st.filename;
-            $('#lora-1-on').checked = true;
-            updateLoraBadge();
+            let targetSlot = 1;
+            for (let i = 1; i <= 6; i++) {
+              const s = $(`#lora-${i}-name`);
+              if (s && s.value === 'None') {
+                targetSlot = i;
+                break;
+              }
+            }
+            $(`#lora-${targetSlot}-name`).value = st.filename;
+            $(`#lora-${targetSlot}-on`).checked = true;
+            await onLoraSlotChanged(targetSlot);
           }
-          showToast(st.msg, "error", 4500);
+          showToast(st.msg, "success", 4500);
         } else if (st.status === 'error') {
           btn.disabled = false;
           statusEl.style.color = "var(--danger)";
