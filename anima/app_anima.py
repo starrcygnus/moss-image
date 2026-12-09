@@ -390,6 +390,62 @@ def _read_asset_info(kind, rel_name):
                 pass
     return item
 
+def _compute_autov1_hash(path):
+    # Fast Civitai AutoV1 hash: reads only 64KB at offset 1MB (~1000x faster for 5GB+ checkpoints)
+    try:
+        fsize = os.path.getsize(path)
+        if fsize < 0x110000:
+            return None
+        with open(path, "rb") as f:
+            f.seek(0x100000)
+            chunk = f.read(0x10000)
+        if len(chunk) == 0x10000:
+            return hashlib.sha256(chunk).hexdigest()[:8].upper()
+    except Exception:
+        pass
+    return None
+
+def _autov1_matches_filesize(vdata, local_bytes):
+    files = vdata.get("files") or []
+    if not files or not local_bytes:
+        return True
+    local_kb = local_bytes / 1024.0
+    for f in files:
+        fkb = f.get("sizeKB")
+        if fkb and abs(float(fkb) - local_kb) / max(local_kb, 1.0) < 0.02:
+            return True
+    return False
+
+def _lookup_civitai_by_file_fast(asset_path, headers):
+    # Tries 64KB AutoV1 hash first (instant on Drive), falls back to full SHA256 only if needed
+    local_size = os.path.getsize(asset_path)
+    av1 = _compute_autov1_hash(asset_path)
+    if av1:
+        try:
+            r = requests.get(f"https://civitai.com/api/v1/model-versions/by-hash/{av1}", headers=headers, timeout=20)
+            if r.status_code == 200:
+                cand = r.json()
+                if _autov1_matches_filesize(cand, local_size):
+                    return cand, av1, None
+        except Exception:
+            pass
+
+    # Fallback: full streaming SHA256
+    h = hashlib.sha256()
+    with open(asset_path, "rb") as f:
+        while True:
+            chunk = f.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    sha = h.hexdigest().upper()
+    r = requests.get(f"https://civitai.com/api/v1/model-versions/by-hash/{sha}", headers=headers, timeout=25)
+    if r.status_code == 200:
+        return r.json(), sha, None
+    elif r.status_code == 404:
+        return None, sha, "Not found on Civitai by hash. Paste the Civitai URL below to link it manually."
+    return None, sha, f"Civitai API returned HTTP {r.status_code}"
+
 def fetch_civitai_info_for_asset(kind, rel_name, civitai_url="", civitai_key=""):
     asset_path, location = _find_asset_path(kind, rel_name)
     if not asset_path:
@@ -422,21 +478,9 @@ def fetch_civitai_info_for_asset(kind, rel_name, civitai_url="", civitai_key="")
             if r_ver.status_code == 200:
                 vdata = r_ver.json()
     else:
-        h = hashlib.sha256()
-        with open(asset_path, "rb") as f:
-            while True:
-                chunk = f.read(4 * 1024 * 1024)
-                if not chunk:
-                    break
-                h.update(chunk)
-        sha = h.hexdigest().upper()
-        r = requests.get(f"https://civitai.com/api/v1/model-versions/by-hash/{sha}", headers=headers, timeout=25)
-        if r.status_code == 200:
-            vdata = r.json()
-        elif r.status_code == 404:
-            return None, "Not found on Civitai by SHA256 hash. Paste the Civitai URL below to link it manually."
-        else:
-            return None, f"Civitai API returned HTTP {r.status_code}"
+        vdata, _, err = _lookup_civitai_by_file_fast(asset_path, headers)
+        if err:
+            return None, err
 
     if not vdata:
         return None, "Could not fetch version info from Civitai."
@@ -492,27 +536,17 @@ def get_lora_triggers_data(rel_name, fetch_civitai=False):
     if st_triggers:
         return {"name": rel_name, "triggers": st_triggers, "source": "safetensors"}
 
-    # 5) On-demand Civitai SHA256 hash lookup
+    # 5) On-demand Civitai fast AutoV1 -> SHA256 hash lookup
     if fetch_civitai:
         try:
-            h = hashlib.sha256()
-            with open(lora_path, "rb") as f:
-                while True:
-                    chunk = f.read(4 * 1024 * 1024)
-                    if not chunk:
-                        break
-                    h.update(chunk)
-            sha = h.hexdigest().upper()
-            r = requests.get(f"https://civitai.com/api/v1/model-versions/by-hash/{sha}", timeout=20)
-            if r.status_code == 200:
-                vdata = r.json()
+            vdata, used_hash, err = _lookup_civitai_by_file_fast(lora_path, {"User-Agent": "Mozilla/5.0"})
+            if vdata:
                 triggers = _normalize_trigger_list(vdata.get("trainedWords") or [])
                 save_civitai_sidecar(lora_path, vdata)
-                cache[rel_name] = {"triggers": triggers, "source": "civitai_hash", "sha256": sha}
+                cache[rel_name] = {"triggers": triggers, "source": "civitai_hash", "hash": used_hash}
                 _save_trigger_cache(cache)
                 return {"name": rel_name, "triggers": triggers, "source": "civitai_hash"}
-            elif r.status_code == 404:
-                return {"name": rel_name, "triggers": [], "source": "civitai_not_found"}
+            return {"name": rel_name, "triggers": [], "source": "civitai_not_found"}
         except Exception as e:
             return {"name": rel_name, "triggers": [], "source": "error", "error": str(e)}
 
