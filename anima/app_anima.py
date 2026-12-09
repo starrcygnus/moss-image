@@ -181,23 +181,276 @@ def _save_trigger_cache(cache_data):
     except Exception:
         pass
 
-def save_civitai_sidecar(model_path, vdata):
+def _strip_html_to_text(raw_html):
+    if not raw_html or not isinstance(raw_html, str):
+        return ""
+    import html as _html
+    s = re.sub(r"(?is)<(script|style).*?>.*?</\1>", "", raw_html)
+    s = re.sub(r"(?i)<br\s*/?>", "\n", s)
+    s = re.sub(r"(?i)</(p|div|li|h[1-6]|tr)>", "\n", s)
+    s = re.sub(r"(?i)<li[^>]*>", "• ", s)
+    s = re.sub(r"<[^>]+>", "", s)
+    s = _html.unescape(s)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+def _extract_civitai_images(vdata, limit=6):
+    imgs = []
+    for item in (vdata.get("images") or []):
+        if not isinstance(item, dict):
+            continue
+        url = (item.get("url") or "").strip()
+        if not url:
+            continue
+        itype = (item.get("type") or "image").lower()
+        if itype == "video" or url.lower().endswith((".mp4", ".webm", ".mov")):
+            continue
+        meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+        imgs.append({
+            "url": url,
+            "prompt": (meta.get("prompt") or "").strip(),
+            "negative": (meta.get("negativePrompt") or "").strip(),
+        })
+        if len(imgs) >= limit:
+            break
+    return imgs
+
+def save_civitai_sidecar(model_path, vdata, mdata=None, download_preview=True):
     if not model_path or not isinstance(vdata, dict):
         return
     try:
         stem = os.path.splitext(model_path)[0]
         sidecar = stem + ".civitai.info"
+        model_id = vdata.get("modelId") or (mdata.get("id") if isinstance(mdata, dict) else None)
+        ver_id = vdata.get("id")
+        model_obj = vdata.get("model") if isinstance(vdata.get("model"), dict) else {}
+        model_name = (mdata.get("name") if isinstance(mdata, dict) else None) or model_obj.get("name") or ""
+        model_desc = (mdata.get("description") if isinstance(mdata, dict) else None) or ""
+        ver_desc = vdata.get("description") or ""
+        images = _extract_civitai_images(vdata, limit=6)
+        civitai_url = f"https://civitai.com/models/{model_id}?modelVersionId={ver_id}" if (model_id and ver_id) else (
+            f"https://civitai.com/models/{model_id}" if model_id else ""
+        )
+
         payload = {
-            "id": vdata.get("id"),
-            "modelId": vdata.get("modelId"),
+            "id": ver_id,
+            "modelId": model_id,
             "name": vdata.get("name"),
+            "modelName": model_name,
             "trainedWords": vdata.get("trainedWords") or [],
             "baseModel": vdata.get("baseModel"),
+            "description": ver_desc,
+            "modelDescription": model_desc,
+            "civitaiUrl": civitai_url,
+            "images": images,
         }
         with open(sidecar, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2, ensure_ascii=False)
+
+        if download_preview and images:
+            preview_path = stem + ".preview.jpg"
+            img_url = images[0]["url"]
+            if "image.civitai.com" in img_url:
+                img_url = re.sub(r"/width=\d+", "/width=450", img_url)
+            try:
+                r_img = requests.get(img_url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+                if r_img.status_code == 200 and len(r_img.content) > 1000:
+                    with open(preview_path, "wb") as pf:
+                        pf.write(r_img.content)
+            except Exception as pe:
+                print(f"Preview thumbnail download note: {pe}")
     except Exception as e:
         print(f"Sidecar metadata note: {e}")
+
+def _find_asset_path(kind, rel_name):
+    rel_clean = (rel_name or "").replace("\\", "/").lstrip("/")
+    if not rel_clean or rel_clean == "None" or ".." in rel_clean.split("/"):
+        return None, ""
+    cfg = get_drive_config()
+    candidates = []
+    if kind == "checkpoint":
+        candidates.append((os.path.join(COMFY_DIR, "models", "diffusion_models", rel_clean), "Colab local"))
+        candidates.append((os.path.join(COMFY_DIR, "models", "unet", rel_clean), "Colab local"))
+        if cfg["connected"]:
+            candidates.append((os.path.join(cfg["models_dir"], "unet", rel_clean), "Google Drive"))
+            candidates.append((os.path.join(cfg["models_dir"], "diffusion_models", rel_clean), "Google Drive"))
+    else:
+        candidates.append((os.path.join(COMFY_DIR, "models", "loras", rel_clean), "Colab local"))
+        if cfg["connected"]:
+            candidates.append((os.path.join(cfg["models_dir"], "loras", rel_clean), "Google Drive"))
+    for cand, loc in candidates:
+        if os.path.isfile(cand):
+            return cand, loc
+    return None, ""
+
+def _find_preview_file(asset_path):
+    if not asset_path:
+        return None
+    stem = os.path.splitext(asset_path)[0]
+    for ext in (".preview.jpg", ".preview.jpeg", ".preview.png", ".preview.webp", ".png", ".jpg", ".jpeg", ".webp"):
+        p = stem + ext
+        if os.path.isfile(p):
+            return p
+    return None
+
+def _read_asset_info(kind, rel_name):
+    asset_path, location = _find_asset_path(kind, rel_name)
+    size_mb = 0
+    if asset_path:
+        try:
+            size_mb = round(os.path.getsize(asset_path) / (1024 * 1024), 1)
+        except OSError:
+            pass
+
+    item = {
+        "kind": kind,
+        "name": rel_name,
+        "title": os.path.splitext(os.path.basename(rel_name))[0],
+        "version": "",
+        "base_model": "",
+        "location": location or "Unknown",
+        "size_mb": size_mb,
+        "has_info": False,
+        "has_preview": False,
+        "preview_url": "",
+        "triggers": [],
+        "description": "",
+        "images": [],
+        "civitai_url": "",
+    }
+    if not asset_path:
+        return item
+
+    preview_file = _find_preview_file(asset_path)
+    if preview_file:
+        item["has_preview"] = True
+        item["preview_url"] = f"/api/library/preview?kind={urllib.parse.quote(kind)}&name={urllib.parse.quote(rel_name)}&t={int(os.path.getmtime(preview_file))}"
+
+    stem = os.path.splitext(asset_path)[0]
+    info_data = None
+    for ext in (".civitai.info", ".metadata.json", ".json"):
+        p = stem + ext
+        if os.path.isfile(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                if isinstance(d, dict):
+                    info_data = d
+                    break
+            except Exception:
+                pass
+
+    if info_data:
+        item["has_info"] = True
+        civitai_sub = info_data.get("civitai") if isinstance(info_data.get("civitai"), dict) else {}
+        model_obj = info_data.get("model") if isinstance(info_data.get("model"), dict) else {}
+        title = info_data.get("modelName") or model_obj.get("name") or civitai_sub.get("model", {}).get("name") or info_data.get("name")
+        if title:
+            item["title"] = str(title)
+        item["version"] = str(info_data.get("name") or civitai_sub.get("name") or "")
+        item["base_model"] = str(info_data.get("baseModel") or civitai_sub.get("baseModel") or "")
+        item["triggers"] = _extract_triggers_from_json(info_data)
+        ver_desc = _strip_html_to_text(info_data.get("description") or civitai_sub.get("description") or "")
+        mod_desc = _strip_html_to_text(info_data.get("modelDescription") or "")
+        if mod_desc and ver_desc and ver_desc not in mod_desc:
+            item["description"] = f"{ver_desc}\n\n---\n\n{mod_desc}"
+        else:
+            item["description"] = mod_desc or ver_desc
+
+        mid = info_data.get("modelId") or civitai_sub.get("modelId")
+        vid = info_data.get("id") or civitai_sub.get("id")
+        item["civitai_url"] = info_data.get("civitaiUrl") or (
+            f"https://civitai.com/models/{mid}?modelVersionId={vid}" if (mid and vid) else (
+                f"https://civitai.com/models/{mid}" if mid else ""
+            )
+        )
+        raw_imgs = info_data.get("images") or civitai_sub.get("images") or []
+        if isinstance(raw_imgs, list):
+            cleaned_imgs = []
+            for img in raw_imgs[:6]:
+                if isinstance(img, dict) and img.get("url"):
+                    cleaned_imgs.append({
+                        "url": img["url"],
+                        "prompt": img.get("prompt") or ((img.get("meta") or {}).get("prompt") if isinstance(img.get("meta"), dict) else "") or "",
+                        "negative": img.get("negative") or ((img.get("meta") or {}).get("negativePrompt") if isinstance(img.get("meta"), dict) else "") or "",
+                    })
+            item["images"] = cleaned_imgs
+            if not item["has_preview"] and cleaned_imgs:
+                item["preview_url"] = cleaned_imgs[0]["url"]
+
+    # Also check .txt triggers if none in JSON
+    if not item["triggers"]:
+        txt_path = stem + ".txt"
+        if os.path.isfile(txt_path):
+            try:
+                with open(txt_path, "r", encoding="utf-8", errors="ignore") as f:
+                    lines = [ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")]
+                item["triggers"] = _normalize_trigger_list(",".join(lines))
+            except Exception:
+                pass
+    return item
+
+def fetch_civitai_info_for_asset(kind, rel_name, civitai_url="", civitai_key=""):
+    asset_path, location = _find_asset_path(kind, rel_name)
+    if not asset_path:
+        return None, "Model file not found on disk."
+
+    headers = {"User-Agent": "Mozilla/5.0"}
+    if civitai_key:
+        headers["Authorization"] = f"Bearer {civitai_key}"
+
+    vdata = None
+    mdata = None
+    civitai_url = (civitai_url or "").strip()
+
+    if civitai_url:
+        parsed = urllib.parse.urlparse(civitai_url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        m_page = re.search(r"/models/(\d+)", parsed.path)
+        m_dl = re.search(r"/api/download/models/(\d+)", parsed.path)
+        vid = m_dl.group(1) if m_dl else (qs.get("modelVersionId", [None])[0])
+        mid = m_page.group(1) if m_page else None
+        if not vid and mid:
+            r = requests.get(f"https://civitai.com/api/v1/models/{mid}", headers=headers, timeout=20)
+            if r.status_code == 200:
+                mdata = r.json()
+                vers = mdata.get("modelVersions") or []
+                if vers:
+                    vid = str(vers[0]["id"])
+        if vid:
+            r_ver = requests.get(f"https://civitai.com/api/v1/model-versions/{vid}", headers=headers, timeout=20)
+            if r_ver.status_code == 200:
+                vdata = r_ver.json()
+    else:
+        h = hashlib.sha256()
+        with open(asset_path, "rb") as f:
+            while True:
+                chunk = f.read(4 * 1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+        sha = h.hexdigest().upper()
+        r = requests.get(f"https://civitai.com/api/v1/model-versions/by-hash/{sha}", headers=headers, timeout=25)
+        if r.status_code == 200:
+            vdata = r.json()
+        elif r.status_code == 404:
+            return None, "Not found on Civitai by SHA256 hash. Paste the Civitai URL below to link it manually."
+        else:
+            return None, f"Civitai API returned HTTP {r.status_code}"
+
+    if not vdata:
+        return None, "Could not fetch version info from Civitai."
+
+    if not mdata and vdata.get("modelId"):
+        try:
+            r_mod = requests.get(f"https://civitai.com/api/v1/models/{vdata['modelId']}", headers=headers, timeout=20)
+            if r_mod.status_code == 200:
+                mdata = r_mod.json()
+        except Exception:
+            pass
+
+    save_civitai_sidecar(asset_path, vdata, mdata=mdata, download_preview=True)
+    return _read_asset_info(kind, rel_name), None
 
 def get_lora_triggers_data(rel_name, fetch_civitai=False):
     lora_path = _find_lora_file_path(rel_name)
@@ -1411,7 +1664,15 @@ def run_download_task(raw_entry, target_type, civitai_key, custom_name_override=
             DOWNLOAD_STATE["msg"] = f"Downloading {fname}..."
             download_file_robust(final_url, dest_dir, fname, headers=None)
             if civitai_vdata:
-                save_civitai_sidecar(os.path.join(dest_dir, fname), civitai_vdata)
+                civitai_mdata = None
+                if civitai_vdata.get("modelId"):
+                    try:
+                        r_mod = requests.get(f"https://civitai.com/api/v1/models/{civitai_vdata['modelId']}", headers=headers, timeout=15)
+                        if r_mod.status_code == 200:
+                            civitai_mdata = r_mod.json()
+                    except Exception:
+                        pass
+                save_civitai_sidecar(os.path.join(dest_dir, fname), civitai_vdata, mdata=civitai_mdata, download_preview=True)
 
         else:
             if "huggingface.co" in domain and "/blob/" in url:
@@ -1669,6 +1930,71 @@ def api_delete_lora_set():
         del sets[name]
         _write_lora_sets(sets, path)
     return jsonify(sets=sets, storage=storage)
+
+def _list_all_assets():
+    diff_dir = os.path.join(COMFY_DIR, "models", "diffusion_models")
+    unet_dir = os.path.join(COMFY_DIR, "models", "unet")
+    lora_dir = os.path.join(COMFY_DIR, "models", "loras")
+    drive_cfg = get_drive_config()
+    diff_exts = (".safetensors", ".ckpt", ".pt", ".bin")
+    lora_exts = (".safetensors", ".pt")
+
+    ckpts, loras = [], []
+    def add_u(arr, val):
+        if val and val != "None" and val not in arr:
+            arr.append(val)
+
+    for d in (diff_dir, unet_dir):
+        for m in sorted(_walk_model_files(d, diff_exts)):
+            add_u(ckpts, m)
+    for l in sorted(_walk_model_files(lora_dir, lora_exts)):
+        add_u(loras, l)
+
+    if drive_cfg["connected"]:
+        for sub in ("unet", "diffusion_models"):
+            for m in sorted(_walk_model_files(os.path.join(drive_cfg["models_dir"], sub), diff_exts)):
+                add_u(ckpts, m)
+        for l in sorted(_walk_model_files(os.path.join(drive_cfg["models_dir"], "loras"), lora_exts)):
+            add_u(loras, l)
+
+    ckpts.sort(key=lambda s: (0 if "anima" in s.lower() else 1, s.lower()))
+    loras.sort(key=lambda s: s.lower())
+    return ckpts, loras, drive_cfg
+
+@app.get("/api/library")
+def api_library():
+    ckpts, loras, drive_cfg = _list_all_assets()
+    return jsonify(
+        checkpoints=[_read_asset_info("checkpoint", m) for m in ckpts],
+        loras=[_read_asset_info("lora", l) for l in loras],
+        gdrive_connected=drive_cfg["connected"],
+    )
+
+@app.get("/api/library/preview")
+def api_library_preview():
+    kind = (request.args.get("kind") or "lora").strip().lower()
+    name = (request.args.get("name") or "").strip()
+    asset_path, _ = _find_asset_path(kind, name)
+    pfile = _find_preview_file(asset_path)
+    if not pfile or not os.path.isfile(pfile):
+        return ("Not found", 404)
+    ext = os.path.splitext(pfile)[1].lower()
+    mimes = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+    return Response(open(pfile, "rb").read(), mimetype=mimes.get(ext, "image/jpeg"))
+
+@app.post("/api/library/fetch")
+def api_library_fetch():
+    p = request.get_json(force=True, silent=True) or {}
+    kind = (p.get("kind") or "lora").strip().lower()
+    name = (p.get("name") or "").strip()
+    civitai_url = (p.get("civitai_url") or "").strip()
+    civitai_key = (p.get("civitai_key") or "").strip()
+    if not name:
+        return jsonify(error="No model name provided"), 400
+    item, err = fetch_civitai_info_for_asset(kind, name, civitai_url=civitai_url, civitai_key=civitai_key)
+    if err:
+        return jsonify(error=err), 404
+    return jsonify(item=item)
 
 @app.get("/api/tags")
 def search_tags():
@@ -2394,6 +2720,209 @@ INDEX_HTML = r'''<!doctype html>
     .toast.success { border-left-color: var(--success); }
     .toast.error { border-left-color: var(--danger); }
     .toast.info { border-left-color: var(--accent); }
+
+    /* Model & LoRA Library Modal */
+    .lib-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.72);
+      z-index: 99990;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .lib-backdrop.open { display: flex; }
+    .lib-modal {
+      width: min(1260px, 95vw);
+      height: min(88vh, 860px);
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.85);
+    }
+    .lib-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      background: var(--bg-card);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .lib-tabs {
+      display: flex;
+      gap: 4px;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 2px;
+    }
+    .lib-tab-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 12px;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+    .lib-tab-btn.active {
+      background: var(--accent);
+      color: #fff;
+    }
+    .lib-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      overflow: hidden;
+    }
+    .lib-grid-pane {
+      flex: 1;
+      min-width: 0;
+      overflow-y: auto;
+      padding: 12px;
+    }
+    .lib-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+      gap: 10px;
+    }
+    .lib-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      overflow: hidden;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      transition: border-color 0.12s;
+    }
+    .lib-card:hover { border-color: var(--accent); }
+    .lib-card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+    .lib-card.in-use { border-color: var(--success); }
+    .lib-thumb {
+      width: 100%;
+      aspect-ratio: 3 / 4;
+      background: #0a0d12;
+      position: relative;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-muted);
+      font-size: 11px;
+    }
+    .lib-thumb img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .lib-card-meta {
+      padding: 7px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .lib-card-title {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .lib-card-sub {
+      font-size: 10px;
+      color: var(--text-muted);
+      display: flex;
+      justify-content: space-between;
+      gap: 4px;
+      font-variant-numeric: tabular-nums;
+    }
+    .lib-badge {
+      position: absolute;
+      top: 5px;
+      left: 5px;
+      background: rgba(13, 17, 23, 0.88);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-size: 9.5px;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+    .lib-badge.active-tag {
+      left: auto;
+      right: 5px;
+      background: #065f46;
+      border-color: var(--success);
+      color: #d1fae5;
+    }
+    .lib-detail-pane {
+      width: 390px;
+      max-width: 44%;
+      min-width: 320px;
+      border-left: 1px solid var(--border);
+      background: var(--bg-panel);
+      overflow-y: auto;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .lib-detail-hero {
+      width: 100%;
+      max-height: 290px;
+      background: #05070a;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .lib-detail-hero img {
+      width: 100%;
+      max-height: 290px;
+      object-fit: contain;
+      display: block;
+    }
+    .lib-ex-strip {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 2px;
+    }
+    .lib-ex-thumb {
+      width: 48px;
+      height: 60px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      object-fit: cover;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .lib-ex-thumb.active { border-color: var(--accent); }
+    .lib-desc {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 11.5px;
+      line-height: 1.45;
+      color: var(--text-muted);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 220px;
+      overflow-y: auto;
+    }
   </style>
 </head>
 <body>
@@ -2407,6 +2936,7 @@ INDEX_HTML = r'''<!doctype html>
         <button type="button" id="btn-mode-turbo" onclick="setPreset('turbo')">⚡ Turbo (8 Steps)</button>
         <button type="button" id="btn-mode-base" class="active" onclick="setPreset('base')">🎨 Base (35 Steps)</button>
       </div>
+      <button class="btn-sub" onclick="openLibraryModal()" title="Browse Checkpoints & LoRAs with Civitai Info & Previews">📚 Library</button>
       <button class="btn-sub" id="btn-drive-outputs" style="display:none;" onclick="toggleDriveOutputs()" title="Toggle saving generated images to Google Drive">☁️ Drive: ON</button>
       <button class="btn-sub" onclick="clearCache()" title="Clear GPU memory">🧹 VRAM</button>
     </div>
@@ -2889,6 +3419,35 @@ INDEX_HTML = r'''<!doctype html>
       </div>
 
       <div class="gallery-strip" id="gallery-strip"></div>
+    </div>
+  </div>
+
+  <!-- Wide Model & LoRA Library Modal -->
+  <div id="library-modal" class="lib-backdrop" onclick="if(event.target===this) closeLibraryModal()">
+    <div class="lib-modal" role="dialog" aria-modal="true" aria-label="Model and LoRA Library">
+      <div class="lib-top">
+        <div class="row" style="gap:10px;">
+          <span style="font-weight:700; font-size:13.5px;">📚 Model & LoRA Library</span>
+          <div class="lib-tabs">
+            <button type="button" class="lib-tab-btn" id="lib-tab-ckpt" onclick="switchLibraryTab('checkpoint')">🎨 Checkpoints (<span id="lib-cnt-ckpt">0</span>)</button>
+            <button type="button" class="lib-tab-btn active" id="lib-tab-lora" onclick="switchLibraryTab('lora')">🎛️ LoRAs (<span id="lib-cnt-lora">0</span>)</button>
+          </div>
+        </div>
+        <div class="row" style="gap:6px; flex:1; justify-content:flex-end; min-width:260px;">
+          <input type="text" id="lib-search" placeholder="Filter by name, trigger, or base model..." oninput="renderLibraryGrid()" style="width:230px; max-width:100%; font-size:11.5px; padding:5px 8px;">
+          <button type="button" class="btn-sub" id="lib-fetch-all-btn" onclick="fetchAllMissingLibraryItems()" title="Hash items without info and save .civitai.info + previews to Drive/local">🔄 Fetch Missing</button>
+          <button type="button" class="btn-sub" onclick="loadLibraryData(true)" title="Reload list from disk/Drive">↻</button>
+          <button type="button" class="btn-sub" onclick="closeLibraryModal()" title="Close (Esc)">✕</button>
+        </div>
+      </div>
+      <div class="lib-body">
+        <div class="lib-grid-pane">
+          <div id="lib-grid" class="lib-grid"></div>
+        </div>
+        <div id="lib-detail" class="lib-detail-pane">
+          <div style="color:var(--text-muted); font-size:12px; text-align:center; margin-top:40px;">Select a Checkpoint or LoRA card to view Civitai details, example gallery, and triggers.</div>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -4408,6 +4967,366 @@ INDEX_HTML = r'''<!doctype html>
           }
         }
       });
+    }
+
+    // ---------------------------------------------------------------------------
+    // Model & LoRA Library Modal (Checkpoints & LoRAs Tabs + Civitai Info)
+    // ---------------------------------------------------------------------------
+    const libState = {
+      tab: 'lora',
+      checkpoints: [],
+      loras: [],
+      selected: null,
+      exampleIdx: 0,
+      fetchingAll: false,
+      stopFetch: false
+    };
+
+    function openLibraryModal(defaultTab) {
+      if (defaultTab) libState.tab = defaultTab;
+      $('#library-modal').classList.add('open');
+      switchLibraryTab(libState.tab, false);
+      loadLibraryData(false);
+    }
+
+    function closeLibraryModal() {
+      libState.stopFetch = true;
+      $('#library-modal').classList.remove('open');
+    }
+
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && $('#library-modal')?.classList.contains('open')) {
+        closeLibraryModal();
+      }
+    });
+
+    function switchLibraryTab(tab, keepSelection = false) {
+      libState.tab = tab;
+      $('#lib-tab-ckpt').classList.toggle('active', tab === 'checkpoint');
+      $('#lib-tab-lora').classList.toggle('active', tab === 'lora');
+      if (!keepSelection) {
+        libState.selected = null;
+        libState.exampleIdx = 0;
+      }
+      renderLibraryGrid();
+      const list = tab === 'checkpoint' ? libState.checkpoints : libState.loras;
+      if (!libState.selected && list.length > 0) {
+        selectLibraryItem(tab, list[0].name);
+      } else {
+        renderLibraryDetail();
+      }
+    }
+
+    async function loadLibraryData(showToastOnDone = false) {
+      const grid = $('#lib-grid');
+      if (grid && !libState.checkpoints.length && !libState.loras.length) {
+        grid.innerHTML = '<div style="color:var(--text-muted); font-size:12px; padding:20px;">Loading models & LoRAs...</div>';
+      }
+      try {
+        const res = await fetch('/api/library');
+        const data = await res.json();
+        libState.checkpoints = data.checkpoints || [];
+        libState.loras = data.loras || [];
+        $('#lib-cnt-ckpt').innerText = libState.checkpoints.length;
+        $('#lib-cnt-lora').innerText = libState.loras.length;
+        renderLibraryGrid();
+        const list = libState.tab === 'checkpoint' ? libState.checkpoints : libState.loras;
+        if (libState.selected) {
+          const updated = list.find(x => x.name === libState.selected.name);
+          libState.selected = updated || (list[0] || null);
+        } else if (list.length > 0) {
+          libState.selected = list[0];
+        }
+        renderLibraryDetail();
+        if (showToastOnDone) showToast('Library refreshed!', 'info', 1600);
+      } catch (e) {
+        showToast('Failed to load library: ' + e.message, 'error');
+      }
+    }
+
+    function _getActiveLoraNames() {
+      const s = new Set();
+      for (let i = 1; i <= 8; i++) {
+        const sel = $(`#lora-${i}-name`);
+        const chk = $(`#lora-${i}-on`);
+        if (sel && sel.value && sel.value !== 'None' && chk && chk.checked) s.add(sel.value);
+      }
+      return s;
+    }
+
+    function renderLibraryGrid() {
+      const grid = $('#lib-grid');
+      if (!grid) return;
+      const q = ($('#lib-search')?.value || '').trim().toLowerCase();
+      const list = libState.tab === 'checkpoint' ? libState.checkpoints : libState.loras;
+      const activeCkpt = $('#checkpoint')?.value || '';
+      const activeLoras = _getActiveLoraNames();
+
+      const filtered = list.filter(item => {
+        if (!q) return true;
+        const hay = `${item.name} ${item.title} ${item.base_model} ${(item.triggers || []).join(' ')}`.toLowerCase();
+        return hay.includes(q);
+      });
+
+      if (!filtered.length) {
+        grid.innerHTML = '<div style="color:var(--text-muted); font-size:12px; padding:20px;">No items match your filter.</div>';
+        return;
+      }
+
+      grid.innerHTML = filtered.map(item => {
+        const isSelected = libState.selected && libState.selected.kind === item.kind && libState.selected.name === item.name;
+        const inUse = item.kind === 'checkpoint' ? (item.name === activeCkpt) : activeLoras.has(item.name);
+        const cls = `lib-card${isSelected ? ' selected' : ''}${inUse ? ' in-use' : ''}`;
+        const thumbHtml = item.preview_url
+          ? `<img src="${_escHtml(item.preview_url)}" loading="lazy" alt="${_escHtml(item.title)}">`
+          : `<div style="text-align:center; padding:8px;"><div style="font-size:22px; margin-bottom:4px;">${item.kind === 'checkpoint' ? '🎨' : '🎛️'}</div><div>No preview</div></div>`;
+        const baseBadge = item.base_model ? `<span class="lib-badge">${_escHtml(item.base_model)}</span>` : (item.location === 'Google Drive' ? `<span class="lib-badge">☁️ Drive</span>` : '');
+        const useBadge = inUse ? `<span class="lib-badge active-tag">In Use</span>` : '';
+        const safeName = _escHtml(item.name).replace(/'/g, '&#39;');
+        const sizeStr = item.size_mb >= 1024 ? `${(item.size_mb / 1024).toFixed(2)} GB` : `${item.size_mb} MB`;
+        return `
+          <div class="${cls}" onclick="selectLibraryItem('${item.kind}', this.dataset.name)" data-name="${_escHtml(item.name)}">
+            <div class="lib-thumb">${thumbHtml}${baseBadge}${useBadge}</div>
+            <div class="lib-card-meta">
+              <div class="lib-card-title" title="${_escHtml(item.title)}">${_escHtml(item.title)}</div>
+              <div class="lib-card-sub">
+                <span>${item.has_info ? '✓ Civitai' : 'No info'}</span>
+                <span>${sizeStr}</span>
+              </div>
+            </div>
+          </div>`;
+      }).join('');
+    }
+
+    function selectLibraryItem(kind, name) {
+      const list = kind === 'checkpoint' ? libState.checkpoints : libState.loras;
+      libState.selected = list.find(x => x.name === name) || null;
+      libState.exampleIdx = 0;
+      renderLibraryGrid();
+      renderLibraryDetail();
+    }
+
+    function selectLibraryExample(idx) {
+      libState.exampleIdx = idx;
+      renderLibraryDetail();
+    }
+
+    function copyLibraryExamplePrompt() {
+      const item = libState.selected;
+      const ex = (item && item.images && item.images[libState.exampleIdx]) || null;
+      if (!ex || !ex.prompt) return showToast('No prompt embedded on this example image.', 'info');
+      navigator.clipboard.writeText(ex.prompt);
+      showToast('Copied Civitai example prompt!', 'success');
+    }
+
+    function useLibraryExamplePrompt() {
+      const item = libState.selected;
+      const ex = (item && item.images && item.images[libState.exampleIdx]) || null;
+      if (!ex || !ex.prompt) return showToast('No prompt embedded on this example image.', 'info');
+      $('#prompt').value = ex.prompt;
+      if (ex.negative) $('#negative').value = ex.negative;
+      showToast('Applied Civitai example prompt!', 'success');
+    }
+
+    function renderLibraryDetail() {
+      const pane = $('#lib-detail');
+      if (!pane) return;
+      const item = libState.selected;
+      if (!item) {
+        pane.innerHTML = '<div style="color:var(--text-muted); font-size:12px; text-align:center; margin-top:40px;">Select a Checkpoint or LoRA card to inspect details.</div>';
+        return;
+      }
+
+      const imgs = item.images || [];
+      const curEx = imgs[libState.exampleIdx] || null;
+      const heroUrl = (curEx && curEx.url) || item.preview_url || '';
+      const heroHtml = heroUrl
+        ? `<div class="lib-detail-hero"><img src="${_escHtml(heroUrl)}" alt="${_escHtml(item.title)}"></div>`
+        : `<div class="lib-detail-hero" style="height:140px; color:var(--text-muted); font-size:12px;">No preview image yet — click Fetch Civitai below</div>`;
+
+      let stripHtml = '';
+      if (imgs.length > 1) {
+        stripHtml = `<div class="lib-ex-strip">` + imgs.map((im, idx) =>
+          `<img class="lib-ex-thumb${idx === libState.exampleIdx ? ' active' : ''}" src="${_escHtml(im.url)}" onclick="selectLibraryExample(${idx})" alt="Example ${idx + 1}">`
+        ).join('') + `</div>`;
+      }
+
+      let exPromptHtml = '';
+      if (curEx && curEx.prompt) {
+        exPromptHtml = `
+          <div class="row" style="gap:6px;">
+            <button type="button" class="btn-sub" style="flex:1;" onclick="copyLibraryExamplePrompt()">📋 Copy Example Prompt</button>
+            <button type="button" class="btn-sub" style="flex:1; border-color:var(--accent);" onclick="useLibraryExamplePrompt()">✨ Use Example Prompt</button>
+          </div>`;
+      }
+
+      const sizeStr = item.size_mb >= 1024 ? `${(item.size_mb / 1024).toFixed(2)} GB` : `${item.size_mb} MB`;
+      const metaTags = [
+        item.location === 'Google Drive' ? '☁️ Google Drive' : '💻 Colab local',
+        sizeStr,
+        item.base_model ? `Base: ${item.base_model}` : '',
+        item.version ? `Ver: ${item.version}` : ''
+      ].filter(Boolean).join(' • ');
+
+      const primaryBtn = item.kind === 'checkpoint'
+        ? `<button type="button" class="btn-main" style="flex:1; padding:8px 12px; font-size:12px;" onclick="useLibraryItem()">✓ Use Checkpoint</button>`
+        : `<button type="button" class="btn-main" style="flex:1; padding:8px 12px; font-size:12px;" onclick="useLibraryItem()">➕ Add to Free LoRA Slot</button>`;
+
+      const triggersHtml = (item.triggers && item.triggers.length)
+        ? `<div>
+            <div style="font-size:11px; font-weight:600; color:var(--text-muted); margin-bottom:4px;">Trigger Words (click to add/remove):</div>
+            <div style="display:flex; flex-wrap:wrap; gap:4px;">
+              ${item.triggers.map(t => `<button type="button" class="btn-sub" style="padding:2px 7px; font-size:10.5px; border-color:rgba(168,85,247,0.5);" data-tag="${_escHtml(t)}" onclick="insertTriggerWord(this.dataset.tag); showToast('Toggled trigger: ' + this.dataset.tag, 'info', 1400);">+ ${_escHtml(t)}</button>`).join('')}
+            </div>
+          </div>`
+        : '';
+
+      const descHtml = item.description
+        ? `<div>
+            <div style="font-size:11px; font-weight:600; color:var(--text-muted); margin-bottom:4px;">Civitai Description & Notes:</div>
+            <div class="lib-desc">${_escHtml(item.description)}</div>
+          </div>`
+        : '';
+
+      const civLink = item.civitai_url
+        ? `<a href="${_escHtml(item.civitai_url)}" target="_blank" rel="noopener" class="btn-sub" style="text-decoration:none; display:inline-flex; align-items:center;">↗ Civitai</a>`
+        : '';
+
+      pane.innerHTML = `
+        ${heroHtml}
+        ${stripHtml}
+        ${exPromptHtml}
+        <div>
+          <div style="font-size:14px; font-weight:700; color:var(--text); word-break:break-word;">${_escHtml(item.title)}</div>
+          <div style="font-size:10.5px; color:var(--text-muted); font-family:'JetBrains Mono', monospace; word-break:break-all; margin-top:2px;">${_escHtml(item.name)}</div>
+          <div style="font-size:10.5px; color:var(--text-muted); margin-top:4px; font-variant-numeric:tabular-nums;">${_escHtml(metaTags)}</div>
+        </div>
+        <div class="row" style="gap:6px;">
+          ${primaryBtn}
+          <button type="button" class="btn-sub" id="lib-btn-fetch-one" onclick="fetchSingleLibraryItem()" title="Fetch info & preview thumbnail from Civitai and save next to file">🔍 Fetch Civitai</button>
+          ${civLink}
+        </div>
+        <div class="row" style="gap:4px;">
+          <input type="text" id="lib-manual-url" placeholder="Optional: paste Civitai URL if hash not found..." style="flex:1; min-width:0; font-size:10.5px; padding:4px 7px;">
+          <button type="button" class="btn-sub" style="padding:4px 8px; font-size:10.5px;" onclick="fetchSingleLibraryItem(true)">🔗 Link</button>
+        </div>
+        ${triggersHtml}
+        ${descHtml}
+      `;
+    }
+
+    async function useLibraryItem() {
+      const item = libState.selected;
+      if (!item) return;
+      if (item.kind === 'checkpoint') {
+        const matched = matchInstalledModel(item.name) || item.name;
+        if ($('#checkpoint')) $('#checkpoint').value = matched;
+        showToast(`Selected Checkpoint: ${matched}`, 'success', 2000);
+        renderLibraryGrid();
+      } else {
+        const matched = matchInstalledLora(item.name) || item.name;
+        for (let i = 1; i <= 8; i++) {
+          const s = $(`#lora-${i}-name`);
+          if (s && s.value === matched && $(`#lora-${i}-on`).checked) {
+            showToast(`"${matched}" is already active in Slot ${i}.`, 'info', 2000);
+            return;
+          }
+        }
+        let targetSlot = 1;
+        for (let i = 1; i <= 8; i++) {
+          const s = $(`#lora-${i}-name`);
+          if (s && s.value === 'None') {
+            targetSlot = i;
+            break;
+          }
+        }
+        $(`#lora-${targetSlot}-name`).value = matched;
+        $(`#lora-${targetSlot}-on`).checked = true;
+        await onLoraSlotChanged(targetSlot);
+        showToast(`Loaded "${item.title}" into Slot ${targetSlot}!`, 'success', 2200);
+        renderLibraryGrid();
+      }
+    }
+
+    async function fetchSingleLibraryItem(useManualUrl = false) {
+      const item = libState.selected;
+      if (!item) return;
+      const manualUrl = useManualUrl ? ($('#lib-manual-url')?.value || '').trim() : '';
+      if (useManualUrl && !manualUrl) return showToast('Paste a Civitai model URL first.', 'error');
+      const btn = $('#lib-btn-fetch-one');
+      if (btn) { btn.disabled = true; btn.innerText = '⏳ Fetching...'; }
+      try {
+        const res = await fetch('/api/library/fetch', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            kind: item.kind,
+            name: item.name,
+            civitai_url: manualUrl,
+            civitai_key: ($('#down-key')?.value || '').trim()
+          })
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) throw new Error(data.error || 'Fetch failed');
+        const arr = item.kind === 'checkpoint' ? libState.checkpoints : libState.loras;
+        const idx = arr.findIndex(x => x.name === item.name);
+        if (idx !== -1) arr[idx] = data.item;
+        libState.selected = data.item;
+        libState.exampleIdx = 0;
+        renderLibraryGrid();
+        renderLibraryDetail();
+        showToast(`Saved Civitai info & preview for ${data.item.title}!`, 'success', 2500);
+      } catch (e) {
+        showToast(e.message, 'error', 4000);
+        if (btn) { btn.disabled = false; btn.innerText = '🔍 Fetch Civitai'; }
+      }
+    }
+
+    async function fetchAllMissingLibraryItems() {
+      const btn = $('#lib-fetch-all-btn');
+      if (libState.fetchingAll) {
+        libState.stopFetch = true;
+        if (btn) btn.innerText = 'Stopping...';
+        return;
+      }
+      const arr = libState.tab === 'checkpoint' ? libState.checkpoints : libState.loras;
+      const missing = arr.filter(x => !x.has_info || !x.has_preview);
+      if (!missing.length) return showToast('All items in this tab already have Civitai info & previews!', 'info', 2500);
+
+      libState.fetchingAll = true;
+      libState.stopFetch = false;
+      let okCount = 0;
+      for (let i = 0; i < missing.length; i++) {
+        if (libState.stopFetch) break;
+        const target = missing[i];
+        if (btn) btn.innerText = `🛑 Stop (${i + 1}/${missing.length})`;
+        try {
+          const res = await fetch('/api/library/fetch', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              kind: target.kind,
+              name: target.name,
+              civitai_key: ($('#down-key')?.value || '').trim()
+            })
+          });
+          const data = await res.json();
+          if (res.ok && data.item) {
+            const idx = arr.findIndex(x => x.name === target.name);
+            if (idx !== -1) arr[idx] = data.item;
+            if (libState.selected && libState.selected.name === target.name) {
+              libState.selected = data.item;
+              renderLibraryDetail();
+            }
+            okCount++;
+            renderLibraryGrid();
+          }
+        } catch (e) {}
+      }
+      libState.fetchingAll = false;
+      libState.stopFetch = false;
+      if (btn) btn.innerText = '🔄 Fetch Missing';
+      showToast(`Finished fetching Civitai info (${okCount}/${missing.length} matched & saved).`, 'success', 3500);
     }
 
     window.onload = () => { loadModels(); loadLoraSets(); initDragAndDrop();
