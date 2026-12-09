@@ -2869,6 +2869,7 @@ INDEX_HTML = r'''<!doctype html>
       width: 390px;
       max-width: 44%;
       min-width: 320px;
+      min-height: 0;
       border-left: 1px solid var(--border);
       background: var(--bg-panel);
       overflow-y: auto;
@@ -2877,9 +2878,13 @@ INDEX_HTML = r'''<!doctype html>
       flex-direction: column;
       gap: 10px;
     }
+    .lib-detail-pane > * {
+      flex-shrink: 0;
+    }
     .lib-detail-hero {
       width: 100%;
-      max-height: 290px;
+      height: 280px;
+      flex-shrink: 0;
       background: #05070a;
       border: 1px solid var(--border);
       border-radius: 7px;
@@ -2890,7 +2895,7 @@ INDEX_HTML = r'''<!doctype html>
     }
     .lib-detail-hero img {
       width: 100%;
-      max-height: 290px;
+      height: 100%;
       object-fit: contain;
       display: block;
     }
@@ -2898,7 +2903,9 @@ INDEX_HTML = r'''<!doctype html>
       display: flex;
       gap: 6px;
       overflow-x: auto;
-      padding-bottom: 2px;
+      padding-bottom: 4px;
+      min-height: 68px;
+      flex-shrink: 0;
     }
     .lib-ex-thumb {
       width: 48px;
