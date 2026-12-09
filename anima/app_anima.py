@@ -357,9 +357,12 @@ def _read_asset_info(kind, rel_name):
         else:
             item["description"] = mod_desc or ver_desc
 
-        mid = info_data.get("modelId") or civitai_sub.get("modelId")
-        vid = info_data.get("id") or civitai_sub.get("id")
-        item["civitai_url"] = info_data.get("civitaiUrl") or (
+        mid = info_data.get("modelId") or info_data.get("model_id") or model_obj.get("id") or civitai_sub.get("modelId")
+        vid = info_data.get("id") or info_data.get("versionId") or civitai_sub.get("id")
+        raw_url = info_data.get("civitaiUrl") or info_data.get("civitai_url") or (
+            info_data.get("url") if isinstance(info_data.get("url"), str) and "civitai.com" in info_data.get("url") else ""
+        )
+        item["civitai_url"] = raw_url or (
             f"https://civitai.com/models/{mid}?modelVersionId={vid}" if (mid and vid) else (
                 f"https://civitai.com/models/{mid}" if mid else ""
             )
@@ -5131,7 +5134,7 @@ INDEX_HTML = r'''<!doctype html>
             <div class="lib-card-meta">
               <div class="lib-card-title" title="${_escHtml(item.title)}">${_escHtml(item.title)}</div>
               <div class="lib-card-sub">
-                <span>${item.has_info ? '✓ Civitai' : 'No info'}</span>
+                <span>${item.civitai_url ? `<a href="${_escHtml(item.civitai_url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()" style="color:var(--accent); text-decoration:none;" title="Open Civitai page">Civitai ↗</a>` : (item.has_info ? '✓ Info' : 'No info')}</span>
                 <span>${sizeStr}</span>
               </div>
             </div>
@@ -5230,7 +5233,11 @@ INDEX_HTML = r'''<!doctype html>
         : '';
 
       const civLink = item.civitai_url
-        ? `<a href="${_escHtml(item.civitai_url)}" target="_blank" rel="noopener" class="btn-sub" style="text-decoration:none; display:inline-flex; align-items:center;">↗ Civitai</a>`
+        ? `<a href="${_escHtml(item.civitai_url)}" target="_blank" rel="noopener" class="btn-sub" style="text-decoration:none; display:inline-flex; align-items:center; border-color:var(--accent); color:var(--text);">🌐 Civitai ↗</a>`
+        : `<a href="https://civitai.com/search/models?query=${encodeURIComponent(item.title)}" target="_blank" rel="noopener" class="btn-sub" style="text-decoration:none; display:inline-flex; align-items:center;">🔎 Search Civitai ↗</a>`;
+
+      const civUrlRow = item.civitai_url
+        ? `<div style="margin-top:4px; font-size:10.5px;"><a href="${_escHtml(item.civitai_url)}" target="_blank" rel="noopener" style="color:var(--accent); text-decoration:underline; word-break:break-all;">${_escHtml(item.civitai_url)} ↗</a></div>`
         : '';
 
       pane.innerHTML = `
@@ -5241,6 +5248,7 @@ INDEX_HTML = r'''<!doctype html>
           <div style="font-size:14px; font-weight:700; color:var(--text); word-break:break-word;">${_escHtml(item.title)}</div>
           <div style="font-size:10.5px; color:var(--text-muted); font-family:'JetBrains Mono', monospace; word-break:break-all; margin-top:2px;">${_escHtml(item.name)}</div>
           <div style="font-size:10.5px; color:var(--text-muted); margin-top:4px; font-variant-numeric:tabular-nums;">${_escHtml(metaTags)}</div>
+          ${civUrlRow}
         </div>
         <div class="row" style="gap:6px;">
           ${primaryBtn}
